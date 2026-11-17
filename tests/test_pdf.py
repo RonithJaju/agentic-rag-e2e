@@ -47,7 +47,9 @@ class PDFObservabilityTests(unittest.TestCase):
             page.insert_text((72, 72), "A PDF for extraction tests.")
             document.save(self.path)
 
-    def test_primary_success_has_timed_child_span_without_document_attributes(self) -> None:
+    def test_primary_success_has_timed_child_span_without_document_attributes(
+        self,
+    ) -> None:
         self.create_pdf()
 
         result = pdf.extract_text_from_pdf(self.path, count_images=True)
@@ -56,8 +58,12 @@ class PDFObservabilityTests(unittest.TestCase):
         self.assertEqual(result["total_pages"], 1)
         self.assertIn("A PDF for extraction tests.", result["pages"][0]["text"])
         spans = self.exporter.get_finished_spans()
-        parent = next(span for span in spans if span.name == span_name("extract_text_from_pdf"))
-        child = next(span for span in spans if span.name == span_name("extract_with_pymupdf"))
+        parent = next(
+            span for span in spans if span.name == span_name("extract_text_from_pdf")
+        )
+        child = next(
+            span for span in spans if span.name == span_name("extract_with_pymupdf")
+        )
         self.assertIsNotNone(parent.context)
         self.assertIsNotNone(child.parent)
         assert parent.context is not None
@@ -109,25 +115,33 @@ class PDFObservabilityTests(unittest.TestCase):
         self.assertIsNone(result["pages"][0]["block_count"])
         self.assertIsNone(result["image_count"])
         spans = self.exporter.get_finished_spans()
-        parent = next(span for span in spans if span.name == span_name("extract_text_from_pdf"))
-        primary = next(span for span in spans if span.name == span_name("extract_with_pymupdf"))
-        fallback = next(span for span in spans if span.name == span_name("extract_with_pdfplumber"))
+        parent = next(
+            span for span in spans if span.name == span_name("extract_text_from_pdf")
+        )
+        primary = next(
+            span for span in spans if span.name == span_name("extract_with_pymupdf")
+        )
+        fallback = next(
+            span for span in spans if span.name == span_name("extract_with_pdfplumber")
+        )
         self.assertNotEqual(parent.status.status_code, StatusCode.ERROR)
         self.assertEqual(primary.status.status_code, StatusCode.ERROR)
         self.assertTrue(primary.events)
         self.assertEqual(fallback.parent.span_id, parent.context.span_id)
         messages = [span.name for span in spans]
         self.assertIn("Primary PDF extractor failed; attempting fallback", messages)
-        self.assertIn("Image resource counting unavailable in pdfplumber fallback", messages)
+        self.assertIn(
+            "Image resource counting unavailable in pdfplumber fallback", messages
+        )
 
-    def test_terminal_failures_are_recorded_without_changing_error_results(self) -> None:
+    def test_terminal_failures_are_recorded_without_changing_error_results(
+        self,
+    ) -> None:
         for use_fallback in (False, True):
             with self.subTest(use_fallback=use_fallback):
                 self.exporter.clear()
 
-                result = pdf.extract_text_from_pdf(
-                    self.path, use_fallback=use_fallback
-                )
+                result = pdf.extract_text_from_pdf(self.path, use_fallback=use_fallback)
 
                 self.assertIn("error", result)
                 self.assertEqual(
@@ -136,13 +150,15 @@ class PDFObservabilityTests(unittest.TestCase):
                 )
                 spans = self.exporter.get_finished_spans()
                 parent = next(
-                    span for span in spans
+                    span
+                    for span in spans
                     if span.name == span_name("extract_text_from_pdf")
                 )
                 self.assertNotEqual(parent.status.status_code, StatusCode.ERROR)
                 message = (
                     "Both PDF extraction methods failed"
-                    if use_fallback else "PDF extraction failed; fallback disabled"
+                    if use_fallback
+                    else "PDF extraction failed; fallback disabled"
                 )
                 error = next(span for span in spans if span.name == message)
                 self.assertEqual(error.attributes["logfire.level_num"], 17)

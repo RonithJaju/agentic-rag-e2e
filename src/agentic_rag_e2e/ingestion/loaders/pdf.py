@@ -1,20 +1,17 @@
-
 from __future__ import annotations
 
 import time
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import logfire
 import pymupdf
-
-from agentic_rag_e2e.observability import install_auto_tracing
 
 from .schemas import ExtractionResult, PageData, normalize_metadata
 
 # ---------------------------------------------------------------------
 # PyMuPDF extractor
 # ---------------------------------------------------------------------
+
 
 def extract_with_pymupdf(
     pdf_path: str | Path,
@@ -43,17 +40,13 @@ def extract_with_pymupdf(
     total_images = 0
 
     with pymupdf.open(path) as doc:
-
         if doc.needs_pass:
-            raise RuntimeError(
-                f"PDF is password protected: {path}"
-            )
+            raise RuntimeError(f"PDF is password protected: {path}")
 
         metadata = normalize_metadata(doc.metadata, format="PDF")
         total_pages = len(doc)
 
         for page_num, page in enumerate(doc, start=1):
-
             # Extract text.
             text = page.get_text("text", sort=True).strip()
 
@@ -67,13 +60,15 @@ def extract_with_pymupdf(
                 image_count = len(page.get_images())
                 total_images += image_count
 
-            pages.append({
-                "page_num": page_num,
-                "text": text,
-                "word_count": len(text.split()),
-                "block_count": len(blocks),
-                "image_count": image_count,
-            })
+            pages.append(
+                {
+                    "page_num": page_num,
+                    "text": text,
+                    "word_count": len(text.split()),
+                    "block_count": len(blocks),
+                    "image_count": image_count,
+                }
+            )
 
     return {
         "file": str(path),
@@ -82,15 +77,14 @@ def extract_with_pymupdf(
         "pages": pages,
         "metadata": metadata,
         "image_count": total_images if count_images else None,
-        "extraction_time_s": round(
-            time.perf_counter() - start, 4
-        ),
+        "extraction_time_s": round(time.perf_counter() - start, 4),
     }
 
 
 # ---------------------------------------------------------------------
 # pdfplumber extractor (fallback)
 # ---------------------------------------------------------------------
+
 
 def extract_with_pdfplumber(
     pdf_path: str | Path,
@@ -113,18 +107,18 @@ def extract_with_pdfplumber(
     pages: list[PageData] = []
 
     with pdfplumber.open(path) as pdf:
-
         for page_num, page in enumerate(pdf.pages, start=1):
-
             text = (page.extract_text() or "").strip()
 
-            pages.append({
-                "page_num": page_num,
-                "text": text,
-                "word_count": len(text.split()),
-                "block_count": None,
-                "image_count": None,
-            })
+            pages.append(
+                {
+                    "page_num": page_num,
+                    "text": text,
+                    "word_count": len(text.split()),
+                    "block_count": None,
+                    "image_count": None,
+                }
+            )
 
         metadata = normalize_metadata(pdf.metadata, format="PDF")
         total_pages = len(pdf.pages)
@@ -136,9 +130,7 @@ def extract_with_pdfplumber(
         "pages": pages,
         "metadata": metadata,
         "image_count": None,
-        "extraction_time_s": round(
-            time.perf_counter() - start, 4
-        ),
+        "extraction_time_s": round(time.perf_counter() - start, 4),
     }
 
 
@@ -163,7 +155,6 @@ def extract_text_from_pdf(
         )
 
     except Exception as primary_error:  # noqa: BLE001 - Parser failures use the error-result contract.
-
         if not use_fallback:
             logfire.exception("PDF extraction failed; fallback disabled")
             return {
@@ -189,7 +180,6 @@ def extract_text_from_pdf(
             return result
 
         except Exception as fallback_error:  # noqa: BLE001 - Preserve errors from both parsers.
-
             logfire.exception("Both PDF extraction methods failed")
 
             return {

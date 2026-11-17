@@ -16,13 +16,15 @@ def extract_text_from_office_file(path: str) -> ExtractionResult:
         for element in elements:
             page_num = element.metadata.page_number or 1
             text = "\n".join(element.text.strip()) or ""
-            page_data.append({
-                "page_num": page_num,
-                "text": text,
-                "word_count": len(text.split()),
-                "block_count": None,
-                "image_count": None,
-            })
+            page_data.append(
+                {
+                    "page_num": page_num,
+                    "text": text,
+                    "word_count": len(text.split()),
+                    "block_count": None,
+                    "image_count": None,
+                }
+            )
 
         return {
             "file": str(path),
@@ -34,9 +36,7 @@ def extract_text_from_office_file(path: str) -> ExtractionResult:
                 format=Path(path).suffix.lstrip(".").upper() or None,
             ),
             "image_count": None,
-            "extraction_time_s": round(
-                time.perf_counter() - start, 4
-            ),
+            "extraction_time_s": round(time.perf_counter() - start, 4),
         }
     except Exception as e:
         logfire.exception("Office extraction failed")

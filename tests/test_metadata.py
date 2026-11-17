@@ -24,8 +24,17 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(
             set(metadata),
             {
-                "format", "title", "author", "subject", "keywords", "creator",
-                "producer", "creationDate", "modDate", "trapped", "encryption",
+                "format",
+                "title",
+                "author",
+                "subject",
+                "keywords",
+                "creator",
+                "producer",
+                "creationDate",
+                "modDate",
+                "trapped",
+                "encryption",
             },
         )
         self.assertTrue(
@@ -33,7 +42,9 @@ class MetadataTests(unittest.TestCase):
         )
         json.dumps(metadata)
 
-    def test_text_metadata_has_nullable_document_fields_not_filesystem_dates(self) -> None:
+    def test_text_metadata_has_nullable_document_fields_not_filesystem_dates(
+        self,
+    ) -> None:
         path = self.directory / "notes.txt"
         path.write_text("First line\nSecond line", encoding="utf-8")
 
@@ -91,7 +102,9 @@ class MetadataTests(unittest.TestCase):
         importlib.util.find_spec("unstructured") is not None,
         "Office extraction requires the unstructured dependency",
     )
-    def test_office_metadata_is_consistent_for_empty_and_populated_documents(self) -> None:
+    def test_office_metadata_is_consistent_for_empty_and_populated_documents(
+        self,
+    ) -> None:
         office = importlib.import_module("agentic_rag_e2e.ingestion.loaders.office")
         element = SimpleNamespace(
             text="Office text",
@@ -111,7 +124,9 @@ class MetadataTests(unittest.TestCase):
                 self.assertIsNone(metadata["author"])
                 self.assertIsNone(metadata["modDate"])
 
-    def test_normalization_handles_native_keys_without_leaking_extra_fields(self) -> None:
+    def test_normalization_handles_native_keys_without_leaking_extra_fields(
+        self,
+    ) -> None:
         metadata = schemas.normalize_metadata(
             {
                 "Title": "Report",

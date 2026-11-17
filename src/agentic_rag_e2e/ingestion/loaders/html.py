@@ -2,16 +2,18 @@ import time
 
 import logfire
 from bs4 import BeautifulSoup
-from .schemas import PageData, ExtractionResult, normalize_metadata
+
+from .schemas import ExtractionResult, PageData, normalize_metadata
+
 
 def extract_html(path: str) -> ExtractionResult:
     start = time.perf_counter()
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()
-        
+
         soup = BeautifulSoup(text, "html.parser")
-        
+
         # Extract MetaData
         html_metadata: dict[str, object] = {
             "title": soup.title.get_text(strip=True) if soup.title else None,
@@ -27,7 +29,7 @@ def extract_html(path: str) -> ExtractionResult:
             if isinstance(name, str) and name.lower() in fields:
                 html_metadata[fields[name.lower()]] = tag.get("content")
         metadata = normalize_metadata(html_metadata, format="HTML")
-        
+
         for tag in soup(["script", "style", "meta", "noscript"]):
             tag.decompose()
 
@@ -47,7 +49,7 @@ def extract_html(path: str) -> ExtractionResult:
             ],
             metadata=metadata,
             image_count=None,
-            extraction_time_s=round(time.perf_counter() - start, 4)
+            extraction_time_s=round(time.perf_counter() - start, 4),
         )
     except Exception as e:  # noqa: BLE001 - Parser failures use the error-result contract.
         logfire.exception("HTML extraction method failed")
@@ -59,6 +61,3 @@ def extract_html(path: str) -> ExtractionResult:
                 "html": str(e),
             },
         }
-
-
-        
