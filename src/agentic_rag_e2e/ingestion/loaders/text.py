@@ -30,7 +30,7 @@ def extract_text_from_file(path: str) -> ExtractionResult:
                 "image_count": None,
                 "extraction_time_s": round(time.perf_counter() - start, 4),
             }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - Parser failures use the error-result contract.
         logfire.exception("Text extraction failed")
         return {
             "file": str(path),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import logfire
@@ -190,3 +191,89 @@ def extract_text_from_pdf(
                     "pdfplumber": str(fallback_error),
                 },
             }
+
+
+# ---------------------------------------------------------------------
+# Batch extraction worker
+# ---------------------------------------------------------------------
+
+
+def _batch_extract_worker(
+    args: tuple[str, bool, bool],
+) -> ExtractionResult:
+    """
+    Worker function for ProcessPoolExecutor.
+
+    Must remain at module level to be picklable.
+    """
+    pdf_path, count_images, use_fallback = args
+
+    return extract_text_from_pdf(
+        pdf_path,
+        count_images=count_images,
+        use_fallback=use_fallback,
+    )
+
+
+# ---------------------------------------------------------------------
+# Batch extraction
+# ---------------------------------------------------------------------
+
+
+def batch_extract(
+    pdf_dir: str | Path,
+    max_workers: int = 4,
+    count_images: bool = False,
+    use_fallback: bool = True,
+) -> list[ExtractionResult]:
+    """
+    Extract all PDFs in a directory concurrently.
+
+    Each worker processes an independent PDF.
+
+    Results preserve the order of input files.
+    """
+    directory = Path(pdf_dir)
+
+    if not directory.is_dir():
+        raise NotADirectoryError(f"Directory not found: {directory}")
+
+    if max_workers < 1:
+        raise ValueError("max_workers must be at least 1")
+
+    pdf_files = sorted(
+        directory.glob("*.pdf"),
+        key=lambda path: path.name.lower(),
+    )
+
+    if not pdf_files:
+        logfire.info("No PDF files found", directory=str(directory))
+        return []
+
+    logfire.info(
+        "Starting batch extraction: {total} PDFs, {max_workers} workers",
+        total=len(pdf_files),
+        max_workers=max_workers,
+    )
+
+    worker_args = [(str(path), count_images, use_fallback) for path in pdf_files]
+
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        results = list(
+            executor.map(
+                _batch_extract_worker,
+                worker_args,
+            )
+        )
+
+    successful = sum("error" not in result for result in results)
+    failed = len(results) - successful
+
+    logfire.info(
+        "Batch extraction completed",
+        successful=successful,
+        failed=failed,
+        total=len(results),
+    )
+
+    return results

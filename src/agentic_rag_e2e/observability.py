@@ -12,6 +12,7 @@ def install_auto_tracing() -> None:
         logfire.install_auto_tracing(
             modules=["agentic_rag_e2e.ingestion.loaders"],
             min_duration=0,
+            check_imported_modules="ignore",
         )
         _auto_tracing_installed = True
 
