@@ -3,39 +3,27 @@ from pathlib import Path
 
 import logfire
 
-from .schemas import ExtractionResult, PageData, normalize_metadata
+from .schemas import (
+    ExtractionResult,
+    extraction_error,
+    extraction_result,
+    make_page,
+    normalize_metadata,
+)
 
 
-def extract_text_from_file(path: str) -> ExtractionResult:
+def extract_text_from_file(
+    path: str, *, preserve_whitespace: bool = False
+) -> ExtractionResult:
     start = time.perf_counter()
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read().strip()
-
-            page: PageData = {
-                "page_num": 1,
-                "text": text,
-                "word_count": len(text.split()),
-                "block_count": len(text.splitlines()),
-                "image_count": None,
-            }
-            return {
-                "file": str(path),
-                "extractor": "text",
-                "total_pages": 1,
-                "pages": [page],
-                "metadata": normalize_metadata(
-                    {"title": Path(path).name}, format="TXT"
-                ),
-                "image_count": None,
-                "extraction_time_s": round(time.perf_counter() - start, 4),
-            }
+        source = Path(path)
+        text = source.read_text(encoding="utf-8", errors="ignore")
+        if not preserve_whitespace:
+            text = text.strip()
+        page = make_page(1, text, block_count=len(text.splitlines()))
+        metadata = normalize_metadata({"title": source.name}, format="TXT")
+        return extraction_result(path, "text", [page], metadata, start)
     except Exception as e:  # noqa: BLE001 - Parser failures use the error-result contract.
         logfire.exception("Text extraction failed")
-        return {
-            "file": str(path),
-            "error": "Text extraction method failed.",
-            "errors": {
-                "text": str(e),
-            },
-        }
+        return extraction_error(path, "Text extraction method failed.", text=e)

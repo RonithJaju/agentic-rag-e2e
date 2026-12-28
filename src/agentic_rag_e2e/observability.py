@@ -1,20 +1,21 @@
 """Configure telemetry at startup, before importing ingestion loaders."""
 
+from functools import cache
+
 import logfire
 
-_auto_tracing_installed = False
 
-
+@cache
 def install_auto_tracing() -> None:
     """Install the import hook once per process, including spawned workers."""
-    global _auto_tracing_installed
-    if not _auto_tracing_installed:
-        logfire.install_auto_tracing(
-            modules=["agentic_rag_e2e.ingestion.loaders"],
-            min_duration=0,
-            check_imported_modules="ignore",
-        )
-        _auto_tracing_installed = True
+    logfire.install_auto_tracing(
+        modules=[
+            f"agentic_rag_e2e.ingestion.loaders.{name}"
+            for name in ("html", "office", "pdf", "text")
+        ],
+        min_duration=0,
+        check_imported_modules="ignore",
+    )
 
 
 def configure_observability() -> None:

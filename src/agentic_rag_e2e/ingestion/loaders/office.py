@@ -2,64 +2,51 @@ import time
 from pathlib import Path
 
 import logfire
+from bs4 import BeautifulSoup
 
 try:
     from unstructured.partition.auto import partition
 except ImportError:
     partition = None
 
-from .schemas import ExtractionResult, PageData, normalize_metadata
+from .html import structured_text
+from .schemas import (
+    ExtractionResult,
+    extraction_error,
+    extraction_result,
+    make_page,
+    normalize_metadata,
+)
 
 
 def extract_text_from_office_file(path: str) -> ExtractionResult:
     start = time.perf_counter()
     if partition is None:
-        return {
-            "file": str(path),
-            "error": "Office extraction requires the 'unstructured' dependency.",
-            "errors": {
-                "office": "Module 'unstructured' is not installed.",
-            },
-        }
+        return extraction_error(
+            path,
+            "Office extraction requires the 'unstructured' dependency.",
+            office="Module 'unstructured' is not installed.",
+        )
 
     try:
-        elements = partition(filename=path)
+        by_page: dict[int, list[str]] = {}
+        for element in partition(filename=path):
+            info = getattr(element, "metadata", None)
+            page_num = getattr(info, "page_number", None) or 1
+            text = (getattr(element, "text", "") or "").strip()
+            if markup := getattr(info, "text_as_html", None):
+                soup = BeautifulSoup(markup, "html.parser")
+                if soup.table:
+                    text = structured_text(soup) or text
+            by_page.setdefault(page_num, []).append(text)
 
-        page_data: list[PageData] = []
-        for element in elements:
-            page_num = (
-                getattr(getattr(element, "metadata", None), "page_number", None) or 1
-            )
-            raw_text = getattr(element, "text", "") or ""
-            text = raw_text.strip()
-            page_data.append(
-                {
-                    "page_num": page_num,
-                    "text": text,
-                    "word_count": len(text.split()),
-                    "block_count": None,
-                    "image_count": None,
-                }
-            )
+        pages = [make_page(num, "\n\n".join(parts)) for num, parts in by_page.items()]
 
-        return {
-            "file": str(path),
-            "extractor": "office",
-            "total_pages": len(page_data),
-            "pages": page_data,
-            "metadata": normalize_metadata(
-                {"title": Path(path).name},
-                format=Path(path).suffix.lstrip(".").upper() or None,
-            ),
-            "image_count": None,
-            "extraction_time_s": round(time.perf_counter() - start, 4),
-        }
+        source = Path(path)
+        metadata = normalize_metadata(
+            {"title": source.name}, format=source.suffix.lstrip(".").upper() or None
+        )
+        return extraction_result(path, "office", pages, metadata, start)
     except Exception as e:  # noqa: BLE001 - Parser failures use the error-result contract.
         logfire.exception("Office extraction failed")
-        return {
-            "file": str(path),
-            "error": "Office extraction method failed.",
-            "errors": {
-                "office": str(e),
-            },
-        }
+        return extraction_error(path, "Office extraction method failed.", office=e)

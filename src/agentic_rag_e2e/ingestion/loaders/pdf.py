@@ -1,43 +1,62 @@
 from __future__ import annotations
 
 import time
-from concurrent.futures import ProcessPoolExecutor
+from collections.abc import Iterable
 from pathlib import Path
 
 import logfire
 import pymupdf
 
-from .schemas import ExtractionResult, PageData, normalize_metadata
+from .schemas import (
+    ExtractionResult,
+    extraction_error,
+    extraction_result,
+    make_page,
+    markdown_table,
+    normalize_metadata,
+)
 
-# ---------------------------------------------------------------------
-# PyMuPDF extractor
-# ---------------------------------------------------------------------
+type Box = tuple[float, float, float, float]
+
+
+def _page_with_tables(
+    tables: list[tuple[Box, str]],
+    words: Iterable[tuple[float, float, float, float, str]],
+) -> str:
+    """Insert each grid once, excluding only words centered inside its bounds."""
+    parts = [(top, left, f"\n{table}\n") for (left, top, _, _), table in tables]
+    outside = []
+    for x0, y0, x1, y1, word in words:
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        if not any(
+            left <= x <= right and top <= y <= bottom
+            for (left, top, right, bottom), _ in tables
+        ):
+            outside.append((y0, x0, word))
+
+    # Keep words on a common baseline together, even beside a narrow table.
+    lines: dict[float, list[tuple[float, str]]] = {}
+    top = None
+    for y, x, word in sorted(outside):
+        if top is None or y - top > 3:
+            top = y
+        lines.setdefault(top, []).append((x, word))
+    for y, line in lines.items():
+        line.sort()
+        parts.append((y, line[0][0], " ".join(w for _, w in line)))
+    return "\n".join(text for _, _, text in sorted(parts)).strip()
 
 
 def extract_with_pymupdf(
     pdf_path: str | Path,
     count_images: bool = False,
 ) -> ExtractionResult:
-    """
-    Extract text, metadata, and optional image resource counts
-    using PyMuPDF.
-
-    Args:
-        pdf_path: Path to the PDF.
-        count_images: Whether to count image resources per page.
-
-    Returns:
-        Structured extraction result.
-
-    Notes:
-        image_count represents the number of image resources
-        referenced by each page, not displayed image instances.
-    """
+    """Extract text and metadata, optionally counting image resources, not instances."""
 
     path = Path(pdf_path)
     start = time.perf_counter()
 
-    pages: list[PageData] = []
+    pages = []
     total_images = 0
 
     with pymupdf.open(path) as doc:
@@ -45,16 +64,21 @@ def extract_with_pymupdf(
             raise RuntimeError(f"PDF is password protected: {path}")
 
         metadata = normalize_metadata(doc.metadata, format="PDF")
-        total_pages = len(doc)
 
         for page_num, page in enumerate(doc, start=1):
-            # Extract text.
-            text = page.get_text("text", sort=True).strip()
-
-            # Get text blocks.
-            blocks = page.get_text("blocks")
-
-            # Count referenced image resources if requested.
+            text_page = page.get_textpage(flags=pymupdf.TEXTFLAGS_TEXT)
+            tables = [
+                (table.bbox, rendered)
+                for table in page.find_tables(use_layout=False).tables
+                if (rendered := markdown_table(table.extract()))
+            ]
+            if tables:
+                text = _page_with_tables(
+                    tables, (w[:5] for w in text_page.extractWORDS())
+                )
+            else:
+                text = page.get_text("text", sort=True, textpage=text_page).strip()
+            block_count = len(text_page.extractBLOCKS())
             image_count = None
 
             if count_images:
@@ -62,29 +86,19 @@ def extract_with_pymupdf(
                 total_images += image_count
 
             pages.append(
-                {
-                    "page_num": page_num,
-                    "text": text,
-                    "word_count": len(text.split()),
-                    "block_count": len(blocks),
-                    "image_count": image_count,
-                }
+                make_page(
+                    page_num, text, block_count=block_count, image_count=image_count
+                )
             )
 
-    return {
-        "file": str(path),
-        "extractor": "pymupdf",
-        "total_pages": total_pages,
-        "pages": pages,
-        "metadata": metadata,
-        "image_count": total_images if count_images else None,
-        "extraction_time_s": round(time.perf_counter() - start, 4),
-    }
-
-
-# ---------------------------------------------------------------------
-# pdfplumber extractor (fallback)
-# ---------------------------------------------------------------------
+    return extraction_result(
+        path,
+        "pymupdf",
+        pages,
+        metadata,
+        start,
+        image_count=total_images if count_images else None,
+    )
 
 
 def extract_with_pdfplumber(
@@ -105,39 +119,30 @@ def extract_with_pdfplumber(
     path = Path(pdf_path)
     start = time.perf_counter()
 
-    pages: list[PageData] = []
-
     with pdfplumber.open(path) as pdf:
-        for page_num, page in enumerate(pdf.pages, start=1):
-            text = (page.extract_text() or "").strip()
-
-            pages.append(
-                {
-                    "page_num": page_num,
-                    "text": text,
-                    "word_count": len(text.split()),
-                    "block_count": None,
-                    "image_count": None,
-                }
-            )
-
+        pages = []
+        for num, page in enumerate(pdf.pages, start=1):
+            tables = [
+                (table.bbox, rendered)
+                for table in page.find_tables()
+                if (rendered := markdown_table(table.extract()))
+            ]
+            if tables:
+                text = _page_with_tables(
+                    tables,
+                    (
+                        (w["x0"], w["top"], w["x1"], w["bottom"], w["text"])
+                        for w in page.extract_words()
+                    ),
+                )
+            else:
+                text = (page.extract_text() or "").strip()
+            pages.append(make_page(num, text))
         metadata = normalize_metadata(pdf.metadata, format="PDF")
-        total_pages = len(pdf.pages)
 
-    return {
-        "file": str(path),
-        "extractor": "pdfplumber",
-        "total_pages": total_pages,
-        "pages": pages,
-        "metadata": metadata,
-        "image_count": None,
-        "extraction_time_s": round(time.perf_counter() - start, 4),
-    }
+    return extraction_result(path, "pdfplumber", pages, metadata, start)
 
 
-# ---------------------------------------------------------------------
-# Main extraction function with fallback
-# ---------------------------------------------------------------------
 def extract_text_from_pdf(
     pdf_path: str | Path,
     count_images: bool = False,
@@ -150,21 +155,12 @@ def extract_text_from_pdf(
     Returns an error result if both extraction methods fail.
     """
     try:
-        return extract_with_pymupdf(
-            pdf_path,
-            count_images=count_images,
-        )
+        return extract_with_pymupdf(pdf_path, count_images=count_images)
 
     except Exception as primary_error:  # noqa: BLE001 - Parser failures use the error-result contract.
         if not use_fallback:
             logfire.exception("PDF extraction failed; fallback disabled")
-            return {
-                "file": str(pdf_path),
-                "error": str(primary_error),
-                "errors": {
-                    "pymupdf": str(primary_error),
-                },
-            }
+            return extraction_error(pdf_path, str(primary_error), pymupdf=primary_error)
 
         logfire.warning(
             "Primary PDF extractor failed; attempting fallback",
@@ -183,97 +179,9 @@ def extract_text_from_pdf(
         except Exception as fallback_error:  # noqa: BLE001 - Preserve errors from both parsers.
             logfire.exception("Both PDF extraction methods failed")
 
-            return {
-                "file": str(pdf_path),
-                "error": "All PDF extraction methods failed.",
-                "errors": {
-                    "pymupdf": str(primary_error),
-                    "pdfplumber": str(fallback_error),
-                },
-            }
-
-
-# ---------------------------------------------------------------------
-# Batch extraction worker
-# ---------------------------------------------------------------------
-
-
-def _batch_extract_worker(
-    args: tuple[str, bool, bool],
-) -> ExtractionResult:
-    """
-    Worker function for ProcessPoolExecutor.
-
-    Must remain at module level to be picklable.
-    """
-    pdf_path, count_images, use_fallback = args
-
-    return extract_text_from_pdf(
-        pdf_path,
-        count_images=count_images,
-        use_fallback=use_fallback,
-    )
-
-
-# ---------------------------------------------------------------------
-# Batch extraction
-# ---------------------------------------------------------------------
-
-
-def batch_extract(
-    pdf_dir: str | Path,
-    max_workers: int = 4,
-    count_images: bool = False,
-    use_fallback: bool = True,
-) -> list[ExtractionResult]:
-    """
-    Extract all PDFs in a directory concurrently.
-
-    Each worker processes an independent PDF.
-
-    Results preserve the order of input files.
-    """
-    directory = Path(pdf_dir)
-
-    if not directory.is_dir():
-        raise NotADirectoryError(f"Directory not found: {directory}")
-
-    if max_workers < 1:
-        raise ValueError("max_workers must be at least 1")
-
-    pdf_files = sorted(
-        directory.glob("*.pdf"),
-        key=lambda path: path.name.lower(),
-    )
-
-    if not pdf_files:
-        logfire.info("No PDF files found", directory=str(directory))
-        return []
-
-    logfire.info(
-        "Starting batch extraction: {total} PDFs, {max_workers} workers",
-        total=len(pdf_files),
-        max_workers=max_workers,
-    )
-
-    worker_args = [(str(path), count_images, use_fallback) for path in pdf_files]
-
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        results = list(
-            executor.map(
-                _batch_extract_worker,
-                worker_args,
+            return extraction_error(
+                pdf_path,
+                "All PDF extraction methods failed.",
+                pymupdf=primary_error,
+                pdfplumber=fallback_error,
             )
-        )
-
-    successful = sum("error" not in result for result in results)
-    failed = len(results) - successful
-
-    logfire.info(
-        "Batch extraction completed",
-        successful=successful,
-        failed=failed,
-        total=len(results),
-    )
-
-    return results

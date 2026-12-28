@@ -1,4 +1,3 @@
-import importlib
 import os
 import subprocess
 import sys
@@ -10,14 +9,16 @@ from unittest.mock import patch
 
 import logfire
 import pymupdf
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
+from agentic_rag_e2e.ingestion.chunking import RAGChunkingPipeline
 from agentic_rag_e2e.observability import install_auto_tracing
 
 install_auto_tracing()
-pdf = importlib.import_module("agentic_rag_e2e.ingestion.loaders.pdf")
+from agentic_rag_e2e.ingestion.loaders import pdf
 
 
 def span_name(function: str) -> str:
@@ -47,6 +48,12 @@ class PDFObservabilityTests(unittest.TestCase):
             page.insert_text((72, 72), "A PDF for extraction tests.")
             document.save(self.path)
 
+    def span(self, name: str) -> ReadableSpan:
+        spans = self.exporter.get_finished_spans()
+        matches = [span for span in spans if span.name == name]
+        self.assertEqual(len(matches), 1, name)
+        return matches[0]
+
     def test_primary_success_has_timed_child_span_without_document_attributes(
         self,
     ) -> None:
@@ -57,15 +64,8 @@ class PDFObservabilityTests(unittest.TestCase):
         self.assertEqual(result["extractor"], "pymupdf")
         self.assertEqual(result["total_pages"], 1)
         self.assertIn("A PDF for extraction tests.", result["pages"][0]["text"])
-        spans = self.exporter.get_finished_spans()
-        parent = next(
-            span for span in spans if span.name == span_name("extract_text_from_pdf")
-        )
-        child = next(
-            span for span in spans if span.name == span_name("extract_with_pymupdf")
-        )
-        self.assertIsNotNone(parent.context)
-        self.assertIsNotNone(child.parent)
+        parent = self.span(span_name("extract_text_from_pdf"))
+        child = self.span(span_name("extract_with_pymupdf"))
         assert parent.context is not None
         assert child.parent is not None
         self.assertEqual(child.parent.span_id, parent.context.span_id)
@@ -74,6 +74,34 @@ class PDFObservabilityTests(unittest.TestCase):
         for span in (parent, child):
             self.assertNotIn("pdf_path", span.attributes)
             self.assertNotIn("pages", span.attributes)
+
+    def test_pdf_tables_preserve_rows_once_and_keep_surrounding_text(self) -> None:
+        with pymupdf.open() as document:
+            page = document.new_page()
+            page.insert_text((50, 70), "Before.")
+            page.insert_text((300, 120), "Beside.")
+            page.insert_text((50, 220), "After.")
+            for x in (50, 150, 250):
+                page.draw_line((x, 100), (x, 190))
+            for y in (100, 130, 160, 190):
+                page.draw_line((50, y), (250, y))
+            for i, value in enumerate(("Name", "Value", "Alice", "100", "Bob", "200")):
+                page.insert_text((60 + 100 * (i % 2), 120 + 30 * (i // 2)), value)
+            document.save(self.path)
+
+        pipeline = RAGChunkingPipeline(chunk_size=45, chunk_overlap=0)
+        for extractor in (pdf.extract_with_pymupdf, pdf.extract_with_pdfplumber):
+            with self.subTest(extractor=extractor.__name__):
+                result = extractor(self.path)
+                text = result["pages"][0]["text"]
+                for word in ("Before.", "Beside.", "After.", "Alice", "Bob"):
+                    self.assertEqual(text.count(word), 1, text)
+                chunks = pipeline.chunk_extraction_result(result)
+                parts = [c for c in chunks if c.metadata["has_table"]]
+                self.assertEqual([c.metadata["table_part"] for c in parts], [1, 2])
+                self.assertTrue(
+                    all(c.content.startswith("| Name | Value |") for c in parts)
+                )
 
     def test_both_pdf_extractors_normalize_document_metadata(self) -> None:
         expected = {
@@ -114,25 +142,15 @@ class PDFObservabilityTests(unittest.TestCase):
         self.assertEqual(result["extractor"], "pdfplumber")
         self.assertIsNone(result["pages"][0]["block_count"])
         self.assertIsNone(result["image_count"])
-        spans = self.exporter.get_finished_spans()
-        parent = next(
-            span for span in spans if span.name == span_name("extract_text_from_pdf")
-        )
-        primary = next(
-            span for span in spans if span.name == span_name("extract_with_pymupdf")
-        )
-        fallback = next(
-            span for span in spans if span.name == span_name("extract_with_pdfplumber")
-        )
+        parent = self.span(span_name("extract_text_from_pdf"))
+        primary = self.span(span_name("extract_with_pymupdf"))
+        fallback = self.span(span_name("extract_with_pdfplumber"))
         self.assertNotEqual(parent.status.status_code, StatusCode.ERROR)
         self.assertEqual(primary.status.status_code, StatusCode.ERROR)
         self.assertTrue(primary.events)
         self.assertEqual(fallback.parent.span_id, parent.context.span_id)
-        messages = [span.name for span in spans]
-        self.assertIn("Primary PDF extractor failed; attempting fallback", messages)
-        self.assertIn(
-            "Image resource counting unavailable in pdfplumber fallback", messages
-        )
+        self.span("Primary PDF extractor failed; attempting fallback")
+        self.span("Image resource counting unavailable in pdfplumber fallback")
 
     def test_terminal_failures_are_recorded_without_changing_error_results(
         self,
@@ -148,83 +166,37 @@ class PDFObservabilityTests(unittest.TestCase):
                     set(result["errors"]),
                     {"pymupdf", "pdfplumber"} if use_fallback else {"pymupdf"},
                 )
-                spans = self.exporter.get_finished_spans()
-                parent = next(
-                    span
-                    for span in spans
-                    if span.name == span_name("extract_text_from_pdf")
-                )
+                parent = self.span(span_name("extract_text_from_pdf"))
                 self.assertNotEqual(parent.status.status_code, StatusCode.ERROR)
                 message = (
                     "Both PDF extraction methods failed"
                     if use_fallback
                     else "PDF extraction failed; fallback disabled"
                 )
-                error = next(span for span in spans if span.name == message)
+                error = self.span(message)
                 self.assertEqual(error.attributes["logfire.level_num"], 17)
                 self.assertTrue(error.events)
                 self.assertEqual(error.parent.span_id, parent.context.span_id)
 
-    def test_empty_batch_records_an_event_under_the_batch_span(self) -> None:
-        self.assertEqual(pdf.batch_extract(self.directory.name), [])
-
-        spans = self.exporter.get_finished_spans()
-        batch = next(span for span in spans if span.name == span_name("batch_extract"))
-        event = next(span for span in spans if span.name == "No PDF files found")
-        self.assertEqual(event.parent.span_id, batch.context.span_id)
-
-    def test_batch_records_structured_counts_and_preserves_input_order(self) -> None:
+    def test_process_directory_traces_pdf_workers_and_preserves_order(self) -> None:
+        inputs = Path(self.directory.name) / "inputs"
+        inputs.mkdir()
+        self.path = inputs / "document.pdf"
         self.create_pdf()
-        second_path = self.path.with_name("another.pdf")
-        second_path.write_bytes(self.path.read_bytes())
-
-        with patch.object(pdf, "ProcessPoolExecutor") as executor:
-            executor.return_value.__enter__.return_value.map.side_effect = (
-                lambda worker, args: map(worker, args)
-            )
-            results = pdf.batch_extract(self.directory.name, max_workers=1)
-
-        self.assertEqual(
-            [result["file"] for result in results],
-            [str(second_path), str(self.path)],
-        )
-        spans = self.exporter.get_finished_spans()
-        batch = next(span for span in spans if span.name == span_name("batch_extract"))
-        completed = next(
-            span for span in spans if span.name == "Batch extraction completed"
-        )
-        self.assertEqual(completed.attributes["successful"], 2)
-        self.assertEqual(completed.attributes["failed"], 0)
-        self.assertEqual(completed.attributes["total"], 2)
-        workers = {
-            span.context.span_id: span
-            for span in spans
-            if span.name == span_name("_batch_extract_worker")
-        }
-        self.assertEqual(len(workers), 2)
-        for worker in workers.values():
-            self.assertEqual(worker.parent.span_id, batch.context.span_id)
-        for span in spans:
-            if span.name == span_name("extract_text_from_pdf"):
-                self.assertIn(span.parent.span_id, workers)
-
-    def test_auto_tracing_is_installed_in_spawned_batch_workers(self) -> None:
-        self.create_pdf()
+        (inputs / "another.txt").write_text("First document.", encoding="utf-8")
         runner = Path(self.directory.name) / "run_batch.py"
         runner.write_text(
             textwrap.dedent(
                 """\
+                import logging
                 import sys
 
                 import logfire
 
-                from agentic_rag_e2e.observability import install_auto_tracing
-
-                install_auto_tracing()
-
-                from agentic_rag_e2e.ingestion.loaders.pdf import batch_extract
+                from agentic_rag_e2e.ingestion.data_processing import process_directory
 
                 if __name__ == "__main__":
+                    logging.basicConfig(level=logging.INFO)
                     logfire.configure(
                         send_to_logfire=False,
                         console=logfire.ConsoleOptions(
@@ -234,10 +206,11 @@ class PDFObservabilityTests(unittest.TestCase):
                         ),
                         metrics=False,
                     )
-                    results = batch_extract(sys.argv[1], max_workers=1)
-                    assert len(results) == 1
-                    assert results[0]["extractor"] == "pymupdf"
-                    assert results[0]["total_pages"] == 1
+                    chunks = process_directory(sys.argv[1], max_workers=2)
+                    assert [c.metadata["filename"] for c in chunks] == [
+                        "another.txt", "document.pdf"
+                    ]
+                    assert chunks[1].metadata["extractor"] == "pymupdf"
                     logfire.force_flush()
                 """
             ),
@@ -248,7 +221,7 @@ class PDFObservabilityTests(unittest.TestCase):
         environment["COLUMNS"] = "240"
 
         completed = subprocess.run(
-            [sys.executable, str(runner), self.directory.name],
+            [sys.executable, str(runner), str(inputs)],
             capture_output=True,
             text=True,
             timeout=60,
@@ -258,8 +231,8 @@ class PDFObservabilityTests(unittest.TestCase):
 
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         output = completed.stdout + completed.stderr
-        self.assertIn(span_name("batch_extract"), output)
-        self.assertIn(span_name("_batch_extract_worker"), output)
+        self.assertIn("2/2 successful, 0 failed, 2 chunks generated", output)
+        self.assertIn(span_name("extract_text_from_pdf"), output)
         self.assertIn(span_name("extract_with_pymupdf"), output)
         self.assertNotIn("cannot be pickled", output)
 

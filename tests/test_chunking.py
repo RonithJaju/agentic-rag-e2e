@@ -6,10 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-
-from agentic_rag_e2e.observability import install_auto_tracing
-
-install_auto_tracing()
+from unittest.mock import patch
 
 from agentic_rag_e2e.ingestion.chunking.chonk import (
     BlockAggregator,
@@ -18,16 +15,11 @@ from agentic_rag_e2e.ingestion.chunking.chonk import (
     RAGChunkingPipeline,
     TextNormalizer,
     get_document_type,
-    normalize_text,
 )
-from agentic_rag_e2e.ingestion.data_processing import (
-    ProcessingTask,
-    _batch_process_file,
-    process_directory,
-)
+from agentic_rag_e2e.ingestion.data_processing import process_directory
 from agentic_rag_e2e.ingestion.loaders.schemas import (
     ExtractionResult,
-    PageData,
+    make_page,
     normalize_metadata,
 )
 
@@ -47,11 +39,6 @@ class TestTextNormalizer(unittest.TestCase):
         self.assertEqual(
             self.normalizer.normalize_unicode(text_with_spaces), "Hello World!"
         )
-
-    def test_unescape_html_entities(self) -> None:
-        raw_html = "AT&amp;T &quot;quoted&quot; &lt;tag&gt; and &#39;apostrophe&#39;"
-        unescaped = self.normalizer.unescape_html_entities(raw_html)
-        self.assertEqual(unescaped, 'AT&T "quoted" <tag> and \'apostrophe\'')
 
     def test_clean_control_characters(self) -> None:
         text = "Page 1\x0cPage 2\x00with\ttab\nand newline"
@@ -75,7 +62,7 @@ class TestTextNormalizer(unittest.TestCase):
     def test_quote_standardization(self) -> None:
         text = "\u201cSmart quotes\u201d and \u2018single quotes\u2019"
         standardized = self.normalizer.standardize_quotes(text)
-        self.assertEqual(standardized, '"Smart quotes" and \'single quotes\'')
+        self.assertEqual(standardized, "\"Smart quotes\" and 'single quotes'")
 
         dashed = "em\u2014dash and en\u2013dash"
         self.assertEqual(self.normalizer.standardize_quotes(dashed), dashed)
@@ -85,17 +72,10 @@ class TestTextNormalizer(unittest.TestCase):
         standardized = self.normalizer.standardize_whitespace(messy_text)
         self.assertEqual(standardized, "Line 1 with multiple spaces.\n\nLine 2.")
 
-    def test_html_entities_only_unescaped_for_html_documents(self) -> None:
-        text_with_entities = "A &amp; B"
-        prose_result = self.normalizer.normalize(
-            text_with_entities, document_type="prose"
-        )
-        self.assertEqual(prose_result, "A &amp; B")
-
-        html_result = self.normalizer.normalize(
-            text_with_entities, document_type="html"
-        )
-        self.assertEqual(html_result, "A & B")
+    def test_chunker_preserves_literal_entities(self) -> None:
+        pipeline = RAGChunkingPipeline(document_type="html")
+        text = "A &amp; B"
+        self.assertEqual(pipeline.chunk(text)[0].content, text)
 
     def test_full_normalize_pipeline_prose(self) -> None:
         messy = (
@@ -112,15 +92,6 @@ class TestTextNormalizer(unittest.TestCase):
             "Conclusion here."
         )
         self.assertEqual(cleaned, expected)
-
-    def test_full_normalize_pipeline_html(self) -> None:
-        messy = "&lt;Header&gt;\r\n&amp; some content"
-        cleaned = self.normalizer.normalize(messy, document_type="html")
-        self.assertEqual(cleaned, "<Header>\n& some content")
-
-    def test_convenience_helper(self) -> None:
-        result = normalize_text("  A   B  \r\n")
-        self.assertEqual(result, "A B")
 
 
 class TestStructuralParsingAndInvariants(unittest.TestCase):
@@ -160,10 +131,7 @@ class TestStructuralParsingAndInvariants(unittest.TestCase):
 
     def test_code_fences_tilde_and_backtick(self) -> None:
         parser = BlockParser()
-        text = (
-            "```python\nprint('hello')\n```\n\n"
-            "~~~bash\necho test\n~~~"
-        )
+        text = "```python\nprint('hello')\n```\n\n~~~bash\necho test\n~~~"
         blocks = parser.parse(text)
         self.assertEqual(len(blocks), 2)
         self.assertEqual(blocks[0].block_type, "code")
@@ -193,17 +161,34 @@ class TestStructuralParsingAndInvariants(unittest.TestCase):
     def test_heading_combines_with_table_and_code(self) -> None:
         parser = BlockParser()
         aggregator = BlockAggregator(max_size=500)
-        text = (
-            "### Table 1: Results\n"
-            "| Metric | Val |\n"
-            "|---|---|\n"
-            "| Acc | 0.9 |"
-        )
+        text = "### Table 1: Results\n| Metric | Val |\n|---|---|\n| Acc | 0.9 |"
         blocks = parser.parse(text)
         groups = aggregator.aggregate(blocks, text)
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0].block_types, ["heading", "table"])
-        self.assertEqual(text[groups[0].start_index : groups[0].end_index], groups[0].content)
+        self.assertEqual(
+            text[groups[0].start_index : groups[0].end_index], groups[0].content
+        )
+
+    def test_paragraph_boundaries_and_skipped_heading_levels(self) -> None:
+        text = (
+            "# Main\nintro\n### Detail\ntext\nTitle\n---\nbody\n- item\n  continuation"
+        )
+        blocks = BlockParser().parse(text)
+        self.assertEqual(
+            [block.content for block in blocks],
+            [
+                "# Main",
+                "intro",
+                "### Detail",
+                "text",
+                "Title\n---",
+                "body",
+                "- item\n  continuation",
+            ],
+        )
+        self.assertEqual(blocks[3].section_path, ["Main", "Detail"])
+        self.assertEqual(blocks[-1].section_path, ["Title"])
 
     def test_table_splitting_provenance_spans(self) -> None:
         table_text = (
@@ -220,9 +205,15 @@ class TestStructuralParsingAndInvariants(unittest.TestCase):
 
         # Every chunk should have the table header repeated
         for i, c in enumerate(chunks):
+            self.assertEqual(c.metadata["table_id"], chunks[0].metadata["table_id"])
+            self.assertEqual(c.metadata["table_part"], i + 1)
+            self.assertEqual(c.metadata["table_total_parts"], len(chunks))
             self.assertIn("| Metric | Description | Threshold |", c.content)
             spans = c.metadata.get("source_spans")
             self.assertIsNotNone(spans)
+            self.assertEqual(
+                "\n".join(table_text[s["start"] : s["end"]] for s in spans), c.content
+            )
             if i == 0:
                 # Chunk 1 is contiguous
                 self.assertEqual(len(spans), 1)
@@ -237,6 +228,29 @@ class TestStructuralParsingAndInvariants(unittest.TestCase):
                 r_span = spans[1]
                 self.assertIn("Threshold", table_text[h_span["start"] : h_span["end"]])
                 self.assertGreater(r_span["end"], r_span["start"])
+
+    def test_table_ids_are_stable_and_scoped_to_source_page_and_offset(self) -> None:
+        table = "| A | B |\n|---|---|\n| a | b |\n| c | d |"
+        pipeline = RAGChunkingPipeline(chunk_size=30, chunk_overlap=0)
+        result: ExtractionResult = {
+            "file": "one.pdf",
+            "pages": [make_page(1, table + "\n\n" + table), make_page(2, table)],
+        }
+        chunks = pipeline.chunk_extraction_result(result)
+        ids = [c.metadata["table_id"] for c in chunks]
+        self.assertEqual([c.metadata["table_part"] for c in chunks], [1, 2] * 3)
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual(
+            ids,
+            [c.metadata["table_id"] for c in pipeline.chunk_extraction_result(result)],
+        )
+        result["file"] = "two.pdf"
+        self.assertNotIn(
+            pipeline.chunk_extraction_result(result)[0].metadata["table_id"], ids
+        )
+        whole = RAGChunkingPipeline().chunk(table)[0]
+        self.assertTrue(whole.metadata["has_table"])
+        self.assertNotIn("table_id", whole.metadata)
 
 
 class TestRAGChunkingPipeline(unittest.TestCase):
@@ -306,36 +320,23 @@ class TestRAGChunkingPipeline(unittest.TestCase):
         pipeline = RAGChunkingPipeline(
             chunk_size=150, chunk_overlap=20, min_chunk_size=30
         )
-        pages: list[PageData] = [
-            {
-                "page_num": 1,
-                "text": "First page discusses system introduction and data ingestion pipeline.",
-                "word_count": 9,
-                "block_count": 1,
-                "image_count": None,
-            },
-            {
-                "page_num": 2,
-                "text": "Second page details vector stores, embedding models, and query routing.",
-                "word_count": 9,
-                "block_count": 1,
-                "image_count": None,
-            },
-        ]
         result: ExtractionResult = {
             "file": "test_guide.pdf",
             "extractor": "pymupdf",
-            "total_pages": 2,
-            "pages": pages,
+            "pages": [
+                make_page(1, "First page discusses data ingestion.", block_count=1),
+                make_page(2, "Second page describes vector stores.", block_count=1),
+            ],
             "metadata": normalize_metadata(
                 {"title": "Test Guide", "author": "DeepMind"}, format="PDF"
             ),
-            "image_count": None,
-            "extraction_time_s": 0.05,
         }
 
         chunks = pipeline.chunk_extraction_result(result)
-        self.assertGreater(len(chunks), 0)
+        self.assertEqual([c.metadata["page_num"] for c in chunks], [1, 2])
+        self.assertEqual(
+            [c.content for c in chunks], [p["text"] for p in result["pages"]]
+        )
 
         for i, chunk in enumerate(chunks):
             self.assertEqual(chunk.metadata["source"], "test_guide.pdf")
@@ -345,48 +346,49 @@ class TestRAGChunkingPipeline(unittest.TestCase):
             self.assertEqual(chunk.metadata["author"], "DeepMind")
             self.assertEqual(chunk.metadata["chunk_index"], i)
             self.assertEqual(chunk.metadata["total_chunks"], len(chunks))
-            self.assertIn("page_num", chunk.metadata)
-
-    def test_pages_chunked_independently(self) -> None:
-        pipeline = RAGChunkingPipeline(
-            chunk_size=500, chunk_overlap=50, min_chunk_size=10
-        )
-        result: ExtractionResult = {
-            "file": "multi_page.pdf",
-            "extractor": "pymupdf",
-            "total_pages": 2,
-            "pages": [
-                {
-                    "page_num": 1,
-                    "text": "Page one content that is fairly short.",
-                    "word_count": 7,
-                    "block_count": 1,
-                    "image_count": None,
-                },
-                {
-                    "page_num": 2,
-                    "text": "Page two content that is also short.",
-                    "word_count": 7,
-                    "block_count": 1,
-                    "image_count": None,
-                },
-            ],
-            "metadata": normalize_metadata(format="PDF"),
-            "image_count": None,
-            "extraction_time_s": 0.01,
-        }
-        chunks = pipeline.chunk_extraction_result(result)
-        page_nums = [c.metadata["page_num"] for c in chunks]
-        for pn in page_nums:
-            self.assertIn(pn, (1, 2))
+            self.assertEqual(chunk.metadata["page_block_count"], 1)
 
     def test_empty_or_failed_extraction_result(self) -> None:
         pipeline = RAGChunkingPipeline()
         self.assertEqual(pipeline.chunk(""), [])
         self.assertEqual(pipeline.chunk_extraction_result({}), [])
+        self.assertEqual(pipeline.chunk_extraction_result({"text": "No pages"}), [])
         self.assertEqual(
             pipeline.chunk_extraction_result({"error": "Failed", "pages": []}), []
         )
+
+    def test_identical_text_does_not_imply_overlap(self) -> None:
+        pipeline = RAGChunkingPipeline(chunk_size=10, chunk_overlap=0)
+        chunks = pipeline.chunk("a" * 20)
+        self.assertEqual([c.start_index for c in chunks], [0, 10])
+        self.assertEqual([c.metadata["overlap_units"] for c in chunks], [0, 0])
+
+    def test_trimmed_windows_can_share_a_start_offset(self) -> None:
+        pipeline = RAGChunkingPipeline(chunk_size=7, chunk_overlap=6)
+        text = "first. fooxyzfoo"
+        chunks = pipeline.chunk(text)
+        self.assertEqual(chunks[-1].end_index, len(text))
+        for chunk in chunks:
+            self.assertEqual(text[chunk.start_index : chunk.end_index], chunk.content)
+
+    def test_word_overlap_uses_character_offsets(self) -> None:
+        pipeline = RAGChunkingPipeline(
+            chunk_size=5,
+            chunk_overlap=2,
+            min_chunk_size=5,
+            length_function=lambda s: len(s.split()),
+        )
+        text = "first second third fourth fifth sixth seventh eighth"
+        chunks = pipeline.chunk(text)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[1].start_index, text.index("fourth"))
+        self.assertEqual(chunks[1].metadata["overlap_units"], 2)
+        self.assertEqual([c.metadata["chunk_size"] for c in chunks], [5, 5])
+        short = pipeline.chunk_extraction_result({"pages": [{"text": "two words"}]})
+        self.assertEqual(short[0].metadata["chunk_size"], 2)
+        self.assertTrue(short[0].metadata["is_small_chunk"])
+        for chunk in chunks:
+            self.assertEqual(text[chunk.start_index : chunk.end_index], chunk.content)
 
     def test_overlap_preserves_boundary_context(self) -> None:
         pipeline = RAGChunkingPipeline(
@@ -416,53 +418,32 @@ class TestDataProcessing(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.dir_path = Path(self.temp_dir.name)
 
-    def test_batch_process_file_with_txt(self) -> None:
-        file_path = self.dir_path / "sample.txt"
-        file_path.write_text(
-            "Introduction to RAG\n\n"
-            "Retrieval-augmented generation enhances LLMs with factual context.",
-            encoding="utf-8",
-        )
+    def test_extraction_failure_logged_once_and_batch_continues(self) -> None:
+        (self.dir_path / "bad.pdf").write_bytes(b"not a PDF")
+        (self.dir_path / "empty.txt").touch()
+        (self.dir_path / "good.txt").write_text("Still processed.", encoding="utf-8")
+        with self.assertLogs(
+            "agentic_rag_e2e.ingestion.data_processing", "INFO"
+        ) as logs:
+            chunks = process_directory(self.dir_path, max_workers=1)
+        self.assertEqual([c.content for c in chunks], ["Still processed."])
+        errors = [r for r in logs.records if r.levelname == "ERROR"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("bad.pdf", errors[0].getMessage())
+        self.assertIsNotNone(errors[0].exc_info)
+        self.assertIn("2/3 successful, 1 failed", logs.output[-1])
 
-        out_dir = self.dir_path / "output_chunks"
-        task = ProcessingTask(
-            file_path=str(file_path),
-            output_dir=str(out_dir),
-            chunk_size=200,
-            chunk_overlap=30,
-            min_chunk_size=20,
-        )
-        _file_result, chunks, error = _batch_process_file(task)
-
-        self.assertIsNone(error, f"Processing failed: {error}")
-        self.assertGreater(len(chunks), 0)
-
-        expected_output = out_dir / "sample.txt.chunks.json"
-        self.assertTrue(expected_output.exists())
-
-        data = json.loads(expected_output.read_text(encoding="utf-8"))
-        self.assertEqual(len(data), len(chunks))
-        self.assertEqual(data[0]["content"], chunks[0].content)
-
-    def test_batch_process_file_reports_saving_failure(self) -> None:
-        """Saving failures return an error rather than silently reporting success."""
-        file_path = self.dir_path / "sample.txt"
-        file_path.write_text("Some text.", encoding="utf-8")
-
-        # Create a file where a directory should be, causing mkdir or save to fail
-        blocking_file = self.dir_path / "blocked"
-        blocking_file.write_text("I am a file, not a directory", encoding="utf-8")
-
-        task = ProcessingTask(
-            file_path=str(file_path),
-            output_dir=str(blocking_file / "subfolder"),
-            chunk_size=100,
-            chunk_overlap=20,
-            min_chunk_size=10,
-        )
-        _, chunks, error = _batch_process_file(task)
-        self.assertIsNotNone(error)
-        self.assertIn("Failed to save chunks", error)
+    def test_save_failure_logged_once_and_temp_file_removed(self) -> None:
+        (self.dir_path / "sample.txt").write_text("Some text.", encoding="utf-8")
+        output = self.dir_path / "output"
+        (output / "sample.txt.chunks.json").mkdir(parents=True)
+        with self.assertLogs(
+            "agentic_rag_e2e.ingestion.data_processing", "ERROR"
+        ) as logs:
+            chunks = process_directory(self.dir_path, output)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("Failed to save chunks", logs.output[0])
+        self.assertFalse((output / "sample.txt.chunks.json.tmp").exists())
         self.assertEqual(chunks, [])
 
     def test_process_directory(self) -> None:
@@ -488,8 +469,79 @@ class TestDataProcessing(unittest.TestCase):
         )
 
         self.assertGreater(len(all_chunks), 0)
-        self.assertTrue((out_dir / "doc1.txt.chunks.json").exists())
-        self.assertTrue((out_dir / "doc2.html.chunks.json").exists())
+        for path in (file1, file2):
+            saved = (out_dir / f"{path.name}.chunks.json").read_text(encoding="utf-8")
+            expected = [
+                c.to_dict() for c in all_chunks if c.metadata["filename"] == path.name
+            ]
+            self.assertEqual(json.loads(saved), expected)
+
+    def test_loaded_html_and_source_code_keep_literal_content(self) -> None:
+        (self.dir_path / "a.html").write_text(
+            "<p>&amp;lt;tag&amp;gt;</p>", encoding="utf-8"
+        )
+        code = '    value = """\uff21\n\n\n    # comment\n    """\n'
+        (self.dir_path / "b.py").write_text(code, encoding="utf-8")
+        html, source = process_directory(self.dir_path, max_workers=1)
+        self.assertEqual(html.content, "&lt;tag&gt;")
+        self.assertEqual(source.content, code)
+        self.assertEqual(source.metadata["block_types"], ["code"])
+
+    def test_adjacent_html_tables_keep_distinct_parts_and_captions(self) -> None:
+        table = (
+            "<table><caption>Results</caption><tr><th>Name</th><th>Value</th></tr>"
+            "<tr><td>A &amp; B</td><td>1</td></tr>"
+            "<tr><td>C | D</td><td>2</td></tr></table>"
+        )
+        (self.dir_path / "tables.html").write_text(
+            "<p>Before.</p>"
+            + table
+            + table.replace("<caption>Results</caption>", "")
+            + "<p>After.</p>",
+            encoding="utf-8",
+        )
+        chunks = process_directory(self.dir_path, chunk_size=48, chunk_overlap=0)
+        parts = [c for c in chunks if c.metadata["has_table"]]
+        self.assertEqual([c.metadata["table_part"] for c in parts], [1, 2, 1, 2])
+        self.assertNotEqual(
+            parts[0].metadata["table_id"], parts[2].metadata["table_id"]
+        )
+        self.assertIn("| A & B | 1 |", parts[0].content)
+        self.assertIn(r"| C \| D | 2 |", parts[1].content)
+        self.assertIn("Results", chunks[0].content)
+        self.assertEqual(chunks[-1].content, "After.")
+
+    def test_count_only_matches_saved_chunks_without_finalizing(self) -> None:
+        (self.dir_path / "doc.html").write_text(
+            "<p>Text &amp;lt; more.</p>" * 100, encoding="utf-8"
+        )
+        (self.dir_path / "empty.txt").touch()
+        count = len(process_directory(self.dir_path, max_workers=1))
+        self.assertGreater(count, 1)
+        with (
+            patch.object(RAGChunkingPipeline, "chunk_extraction_result") as build,
+            self.assertLogs(
+                "agentic_rag_e2e.ingestion.data_processing", "INFO"
+            ) as logs,
+        ):
+            process_directory(self.dir_path, max_workers=1, collect_chunks=False)
+        build.assert_not_called()
+        self.assertIn(
+            f"2/2 successful, 0 failed, {count} chunks generated", logs.output[-1]
+        )
+
+    def test_save_without_collecting_preserves_output_and_counts(self) -> None:
+        (self.dir_path / "input.txt").write_text("Document body.", encoding="utf-8")
+        output = self.dir_path / "output"
+        expected = process_directory(self.dir_path)
+        with self.assertLogs(
+            "agentic_rag_e2e.ingestion.data_processing", "INFO"
+        ) as logs:
+            result = process_directory(self.dir_path, output, collect_chunks=False)
+        self.assertEqual(result, [])
+        self.assertIn("1 chunks generated", logs.output[-1])
+        saved = (output / "input.txt.chunks.json").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(saved), [chunk.to_dict() for chunk in expected])
 
     def test_process_directory_missing(self) -> None:
         with self.assertRaises(FileNotFoundError):

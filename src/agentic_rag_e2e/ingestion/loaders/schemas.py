@@ -1,4 +1,6 @@
-from collections.abc import Mapping
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import TypedDict
 
 
@@ -65,3 +67,64 @@ class ExtractionResult(TypedDict, total=False):
     extraction_time_s: float
     error: str
     errors: dict[str, str]
+
+
+def extraction_error(
+    path: str | Path, message: str, **errors: Exception | str
+) -> ExtractionResult:
+    return ExtractionResult(
+        file=str(path),
+        error=message,
+        errors={name: str(error) for name, error in errors.items()},
+    )
+
+
+def markdown_table(rows: Sequence[Sequence[str | None]]) -> str:
+    """Render one physical line per row, using the first row as the header."""
+    width = max(map(len, rows), default=0)
+    if not width or not any(cell and cell.strip() for row in rows for cell in row):
+        return ""
+
+    lines = []
+    for row in rows:
+        cells = [" ".join((cell or "").split()).replace("|", r"\|") for cell in row]
+        cells.extend([""] * (width - len(cells)))
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.insert(1, "|" + "---|" * width)
+    return "\n".join(lines)
+
+
+def make_page(
+    page_num: int,
+    text: str,
+    *,
+    block_count: int | None = None,
+    image_count: int | None = None,
+) -> PageData:
+    return PageData(
+        page_num=page_num,
+        text=text,
+        word_count=len(text.split()),
+        block_count=block_count,
+        image_count=image_count,
+    )
+
+
+def extraction_result(
+    path: str | Path,
+    extractor: str,
+    pages: list[PageData],
+    metadata: MetaData,
+    start: float,
+    *,
+    image_count: int | None = None,
+) -> ExtractionResult:
+    return ExtractionResult(
+        file=str(path),
+        extractor=extractor,
+        total_pages=len(pages),
+        pages=pages,
+        metadata=metadata,
+        image_count=image_count,
+        extraction_time_s=round(time.perf_counter() - start, 4),
+    )

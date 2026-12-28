@@ -3,61 +3,68 @@ import time
 import logfire
 from bs4 import BeautifulSoup
 
-from .schemas import ExtractionResult, PageData, normalize_metadata
+from .schemas import (
+    ExtractionResult,
+    extraction_error,
+    extraction_result,
+    make_page,
+    markdown_table,
+    normalize_metadata,
+)
+
+_META_FIELDS = {
+    "author": "author",
+    "description": "subject",
+    "keywords": "keywords",
+    "generator": "creator",
+}
+
+
+def structured_text(soup: BeautifulSoup) -> str:
+    """Keep adjacent tables separate while preserving captions and surrounding text."""
+    for table in soup.find_all("table"):
+        if table.find("table"):
+            continue
+        rows = [
+            [cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"])]
+            for row in table.find_all("tr")
+        ]
+        rendered = markdown_table([row for row in rows if row])
+        if rendered:
+            if table.caption:
+                table.insert_before(table.caption.get_text(" ", strip=True))
+            table.clear()
+            table.append(rendered)
+    return "\n".join(
+        f"\n{node}\n"
+        if node.parent is not None and node.parent.name == "table"
+        else node.strip()
+        for node in soup.strings
+        if node.strip()
+    ).strip()
 
 
 def extract_html(path: str) -> ExtractionResult:
     start = time.perf_counter()
     try:
         with open(path, encoding="utf-8") as f:
-            text = f.read()
+            soup = BeautifulSoup(f.read(), "html.parser")
 
-        soup = BeautifulSoup(text, "html.parser")
-
-        # Extract MetaData
+        title = soup.title
         html_metadata: dict[str, object] = {
-            "title": soup.title.get_text(strip=True) if soup.title else None,
+            "title": title.get_text(strip=True) if title else None,
         }
-        fields = {
-            "author": "author",
-            "description": "subject",
-            "keywords": "keywords",
-            "generator": "creator",
-        }
-        for tag in soup.find_all("meta"):
-            name = tag.get("name")
-            if isinstance(name, str) and name.lower() in fields:
-                html_metadata[fields[name.lower()]] = tag.get("content")
-        metadata = normalize_metadata(html_metadata, format="HTML")
-
         for tag in soup(["script", "style", "meta", "noscript"]):
-            tag.decompose()
+            if tag.name == "meta":
+                name = tag.get("name")
+                if isinstance(name, str) and (field := _META_FIELDS.get(name.lower())):
+                    html_metadata[field] = tag.get("content")
+            tag.extract()
 
-        cleaned_text = soup.get_text(separator="\n", strip=True)
-        return ExtractionResult(
-            file=path,
-            extractor="html",
-            total_pages=1,
-            pages=[
-                PageData(
-                    page_num=1,
-                    text=cleaned_text,
-                    word_count=len(cleaned_text.split()),
-                    block_count=None,
-                    image_count=None,
-                )
-            ],
-            metadata=metadata,
-            image_count=None,
-            extraction_time_s=round(time.perf_counter() - start, 4),
-        )
+        metadata = normalize_metadata(html_metadata, format="HTML")
+        page = make_page(1, structured_text(soup))
+        return extraction_result(path, "html", [page], metadata, start)
     except Exception as e:  # noqa: BLE001 - Parser failures use the error-result contract.
         logfire.exception("HTML extraction method failed")
 
-        return {
-            "file": str(path),
-            "error": "HTML extraction method failed.",
-            "errors": {
-                "html": str(e),
-            },
-        }
+        return extraction_error(path, "HTML extraction method failed.", html=e)

@@ -1,29 +1,5 @@
-"""Chunking and text normalization package."""
+"""Public document chunking API."""
 
-from .chonk import (
-    BlockAggregator,
-    BlockGroup,
-    BlockParser,
-    BlockSplitter,
-    Chunk,
-    ChunkFinalizer,
-    LogicalBlock,
-    RAGChunkingPipeline,
-    TextNormalizer,
-    get_document_type,
-    normalize_text,
-)
+from .chonk import Chunk, RAGChunkingPipeline
 
-__all__ = [
-    "BlockAggregator",
-    "BlockGroup",
-    "BlockParser",
-    "BlockSplitter",
-    "Chunk",
-    "ChunkFinalizer",
-    "LogicalBlock",
-    "RAGChunkingPipeline",
-    "TextNormalizer",
-    "get_document_type",
-    "normalize_text",
-]
+__all__ = ["Chunk", "RAGChunkingPipeline"]

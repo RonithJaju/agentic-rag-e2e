@@ -1,4 +1,3 @@
-import importlib
 import json
 import tempfile
 import unittest
@@ -6,12 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from agentic_rag_e2e.observability import install_auto_tracing
-
-install_auto_tracing()
-schemas = importlib.import_module("agentic_rag_e2e.ingestion.loaders.schemas")
-html = importlib.import_module("agentic_rag_e2e.ingestion.loaders.html")
-text = importlib.import_module("agentic_rag_e2e.ingestion.loaders.text")
+from agentic_rag_e2e.ingestion.loaders import html, office, schemas, text
 
 
 class MetadataTests(unittest.TestCase):
@@ -41,6 +35,20 @@ class MetadataTests(unittest.TestCase):
             all(value is None or isinstance(value, str) for value in metadata.values())
         )
         json.dumps(metadata)
+
+    def test_missing_files_report_the_failing_loader_without_pages(self) -> None:
+        for name, loader in (
+            ("text", text.extract_text_from_file),
+            ("html", html.extract_html),
+        ):
+            with self.subTest(name=name):
+                path = str(self.directory / f"missing.{name}")
+                result = loader(path)
+                self.assertEqual(result["file"], path)
+                self.assertNotIn("pages", result)
+                self.assertTrue(result["error"])
+                self.assertEqual(set(result["errors"]), {name})
+                self.assertIn(Path(path).name, result["errors"][name])
 
     def test_text_metadata_has_nullable_document_fields_not_filesystem_dates(
         self,
@@ -98,14 +106,9 @@ class MetadataTests(unittest.TestCase):
         for field in set(metadata) - {"format"}:
             self.assertIsNone(metadata[field])
 
-    @unittest.skipUnless(
-        importlib.util.find_spec("unstructured") is not None,
-        "Office extraction requires the unstructured dependency",
-    )
     def test_office_metadata_is_consistent_for_empty_and_populated_documents(
         self,
     ) -> None:
-        office = importlib.import_module("agentic_rag_e2e.ingestion.loaders.office")
         element = SimpleNamespace(
             text="Office text",
             metadata=SimpleNamespace(page_number=1),
@@ -118,11 +121,41 @@ class MetadataTests(unittest.TestCase):
                     )
 
                 metadata = result["metadata"]
+                self.assertEqual(result["total_pages"], len(elements))
+                if elements:
+                    self.assertEqual(result["pages"][0]["word_count"], 2)
                 self.assert_metadata_shape(metadata)
                 self.assertEqual(metadata["format"], "DOCX")
                 self.assertEqual(metadata["title"], "report.docx")
                 self.assertIsNone(metadata["author"])
                 self.assertIsNone(metadata["modDate"])
+
+    def test_office_prefers_structured_table_over_flattened_text(self) -> None:
+        table = SimpleNamespace(
+            text="Name Value Alice 10",
+            metadata=SimpleNamespace(
+                page_number=2,
+                text_as_html="<table><tr><th>Name</th><th>Value</th></tr>"
+                "<tr><td>Alice</td><td>10</td></tr></table>",
+            ),
+        )
+        with patch.object(office, "partition", return_value=[table]):
+            page = office.extract_text_from_office_file("report.docx")["pages"][0]
+        self.assertEqual(page["page_num"], 2)
+        self.assertEqual(page["text"], "| Name | Value |\n|---|---|\n| Alice | 10 |")
+
+    def test_office_combines_elements_by_page_before_chunking(self) -> None:
+        elements = [
+            SimpleNamespace(text="Repeat", metadata=SimpleNamespace(page_number=num))
+            for num in (1, 1, 2)
+        ]
+        with patch.object(office, "partition", return_value=elements):
+            result = office.extract_text_from_office_file("report.docx")
+        self.assertEqual(result["total_pages"], 2)
+        self.assertEqual(
+            [(p["page_num"], p["text"]) for p in result["pages"]],
+            [(1, "Repeat\n\nRepeat"), (2, "Repeat")],
+        )
 
     def test_normalization_handles_native_keys_without_leaking_extra_fields(
         self,
