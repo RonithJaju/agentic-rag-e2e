@@ -7,11 +7,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from uuid import UUID
 
 from agentic_rag_e2e.ingestion.chunking.chonk import (
     BlockAggregator,
     BlockParser,
     Chunk,
+    ChunkFinalizer,
     RAGChunkingPipeline,
     TextNormalizer,
     get_document_type,
@@ -314,7 +316,25 @@ class TestRAGChunkingPipeline(unittest.TestCase):
         self.assertEqual(len(chunks1), len(chunks2))
         for c1, c2 in zip(chunks1, chunks2):
             self.assertEqual(c1.chunk_id, c2.chunk_id)
+            self.assertEqual(str(UUID(c1.chunk_id)), c1.chunk_id)
+            self.assertEqual(UUID(c1.chunk_id).version, 5)
             self.assertEqual(c1.content, c2.content)
+
+    def test_chunk_ids_distinguish_content_and_provenance(self) -> None:
+        original_id = ChunkFinalizer.generate_chunk_id(
+            "Example text", "test.txt", 0, 12, 1
+        )
+        for args in (
+            ("Changed text", "test.txt", 0, 12, 1),
+            ("Example text", "other.txt", 0, 12, 1),
+            ("Example text", "test.txt", 1, 12, 1),
+            ("Example text", "test.txt", 0, 13, 1),
+            ("Example text", "test.txt", 0, 12, 2),
+        ):
+            with self.subTest(args=args):
+                self.assertNotEqual(
+                    original_id, ChunkFinalizer.generate_chunk_id(*args)
+                )
 
     def test_chunk_extraction_result(self) -> None:
         pipeline = RAGChunkingPipeline(

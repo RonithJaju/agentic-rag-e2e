@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
@@ -602,9 +603,9 @@ class ChunkFinalizer:
         end_index: int,
         page_num: int | None = None,
     ) -> str:
-        """Generate a deterministic 24-character SHA-256 chunk ID."""
-        hash_input = f"{source}|{page_num}|{start_index}|{end_index}|{content}"
-        return hashlib.sha256(hash_input.encode("utf-8")).hexdigest()[:24]
+        """Generate a deterministic UUID suitable for a Qdrant point ID."""
+        name = f"{source}|{page_num}|{start_index}|{end_index}|{content}"
+        return str(uuid5(NAMESPACE_URL, name))
 
     @staticmethod
     def finalize(

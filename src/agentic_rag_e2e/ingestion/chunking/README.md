@@ -292,8 +292,10 @@ table part numbers start at one.
 | 2 | Header and Ben's row | 39 | 0 | 2 of 3 |
 | 3 | Header and Cy's row | 38 | 0 | 3 of 3 |
 
-Each chunk gets a deterministic ID based on source, page number, offsets,
-and content. Metadata includes the section path, block types, size, word
+Each chunk gets a deterministic UUIDv5 based on source, page number, offsets,
+and content. Use `chunk_id` directly as the Qdrant point ID; no separate hash
+or ID mapping is needed. Previously exported chunks with hash IDs must be
+regenerated before indexing into Qdrant. Metadata includes the section path, block types, size, word
 count, preview, and document-wide chunk count. A chunk below 20 characters
 in this example would still be returned with `is_small_chunk: true`.
 
